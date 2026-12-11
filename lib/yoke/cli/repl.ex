@@ -69,6 +69,10 @@ defmodule Yoke.CLI.Repl do
       )
     )
 
+    if not is_nil(opts[:conversation] || opts[:resume]) do
+      print_conversation_tail(session_pid, session_id)
+    end
+
     history = LineEditor.load_history()
     loop(session_pid, session_id, history)
   end
@@ -300,6 +304,16 @@ defmodule Yoke.CLI.Repl do
 
   def handle_input("/help " <> topic, _session_pid, _session_id) do
     IO.puts(Yoke.CLI.Help.text(topic))
+    :continue
+  end
+
+  def handle_input("/btw " <> question, session_pid, _session_id) do
+    Yoke.CLI.Btw.run(session_pid, question)
+    :continue
+  end
+
+  def handle_input("/btw", session_pid, _session_id) do
+    Yoke.CLI.Btw.run(session_pid, nil)
     :continue
   end
 
@@ -907,12 +921,48 @@ defmodule Yoke.CLI.Repl do
         )
 
       case res do
-        {:ok, %{content: review_md}} ->
+        {:ok, %{content: review_md} = review_res} ->
           Formatter.safe_puts("\n" <> Formatter.format_agent_response(review_md) <> "\n")
           Formatter.flush()
 
-          raw_findings = Yoke.PRReview.parse_findings(review_md)
-          findings = Yoke.PRReview.drop_already_reported(raw_findings, ctx.peer_comments)
+          raw_findings =
+            case Map.fetch(review_res, :findings) do
+              {:ok, list} when is_list(list) -> list
+              _ -> Yoke.PRReview.parse_findings(review_md)
+            end
+
+          findings_after_peers =
+            Yoke.PRReview.drop_already_reported(raw_findings, ctx.peer_comments)
+
+          dropped_peers = length(raw_findings) - length(findings_after_peers)
+
+          if dropped_peers > 0 do
+            IO.puts(
+              Formatter.format_info(
+                "Filtered #{dropped_peers} finding(s) already reported by peer comments."
+              )
+            )
+          end
+
+          post_endorsements = Keyword.get(review_opts, :post_endorsements, true)
+
+          findings =
+            if post_endorsements do
+              findings_after_peers
+            else
+              kept = Yoke.PRReview.actionable_findings(findings_after_peers)
+              skipped = length(findings_after_peers) - length(kept)
+
+              if skipped > 0 do
+                IO.puts(
+                  Formatter.format_info(
+                    "Skipped #{skipped} endorsement(s) because review_post_endorsements is disabled."
+                  )
+                )
+              end
+
+              kept
+            end
 
           if findings == [] do
             IO.puts(Formatter.format_info("Review completed: no new findings to triage."))
@@ -925,21 +975,34 @@ defmodule Yoke.CLI.Repl do
             {:ok, accepted_findings, _declined} = Yoke.PRReview.interactive_review(findings)
 
             if accepted_findings != [] do
+              posted_findings =
+                if post_endorsements,
+                  do: accepted_findings,
+                  else: Yoke.PRReview.actionable_findings(accepted_findings)
+
               fix_prompt = Yoke.PRReview.build_fix_prompt(accepted_findings)
 
-              pr_body =
-                Yoke.PRReview.build_pr_comment_body(
-                  accepted_findings,
-                  fix_prompt,
-                  [{:cwd, ctx.cwd} | review_opts]
+              if posted_findings == [] do
+                IO.puts(
+                  Formatter.format_info(
+                    "No postable findings selected (endorsements posting is disabled); skipping GitHub submission."
+                  )
                 )
+              else
+                pr_body =
+                  Yoke.PRReview.build_pr_comment_body(
+                    accepted_findings,
+                    fix_prompt,
+                    [{:cwd, ctx.cwd} | review_opts]
+                  )
 
-              maybe_post_review_to_github(
-                accepted_findings,
-                pr_body,
-                ctx,
-                review_opts
-              )
+                maybe_post_review_to_github(
+                  accepted_findings,
+                  pr_body,
+                  ctx,
+                  review_opts
+                )
+              end
 
               accepted_issues = Yoke.PRReview.actionable_findings(accepted_findings)
 
@@ -1834,6 +1897,14 @@ defmodule Yoke.CLI.Repl do
     :continue
   end
 
+  def handle_input("/config paste_inline_max_lines " <> val, _session_pid, _session_id) do
+    configure_non_neg_int("paste_inline_max_lines", val, "paste inline max lines")
+  end
+
+  def handle_input("/config paste_inline_max_chars " <> val, _session_pid, _session_id) do
+    configure_non_neg_int("paste_inline_max_chars", val, "paste inline max chars")
+  end
+
   def handle_input("/config toggle", _session_pid, _session_id) do
     IO.puts(
       Formatter.format_error(
@@ -1862,6 +1933,8 @@ defmodule Yoke.CLI.Repl do
     - `/config languages <lang1,lang2...>` — Explicitly specify languages used in project (or `auto` to auto-detect)
     - `/config style <starship|extended|compact|minimal>` — Switch prompt visual layout style
     - `/config prompt <template>` — Set custom prompt template (placeholders: `{session}`, `{model}`, `{mode}`, `{tasks}`)
+    - `/config paste_inline_max_lines <n>` — Max lines pasted inline before collapsing into a `📋 [N lines]` chip (default: `3`, so 4+ lines collapse)
+    - `/config paste_inline_max_chars <n>` — Max chars pasted inline before collapsing into a `📋 [N chars]` chip (default: `1000`)
     - `/config toggle <setting_key>` — Toggle feature on/off (e.g. `enable_autosuggestions`, `enable_syntax_highlighting`, `enable_context_gauge`, `compact_status_bar`)
 
     **Status Bar:** The ruler line above the prompt shows, in priority order:
@@ -2402,6 +2475,7 @@ defmodule Yoke.CLI.Repl do
       end
 
     IO.puts(Formatter.format_success("Switched active REPL session to '#{id}'"))
+    print_conversation_tail(new_pid, id)
     {:switch_session, id, new_pid}
   end
 
@@ -3289,11 +3363,49 @@ defmodule Yoke.CLI.Repl do
   end
 
   defp maybe_post_review_to_github(accepted_findings, pr_body, ctx, review_opts) do
-    event = Yoke.PRReview.review_event(accepted_findings)
+    post_endorsements = Keyword.get(review_opts, :post_endorsements, true)
+    post_inline_comments = Keyword.get(review_opts, :post_inline_comments, true)
+
+    posted_findings =
+      if post_endorsements,
+        do: accepted_findings,
+        else: Yoke.PRReview.actionable_findings(accepted_findings)
+
+    inline_count =
+      if post_inline_comments do
+        Enum.count(
+          posted_findings,
+          &(&1.file && &1.line && MapSet.member?(ctx.valid_lines, {&1.file, &1.line}))
+        )
+      else
+        0
+      end
+
+    sidenote_count = length(posted_findings) - inline_count
+
+    count_summary =
+      cond do
+        posted_findings == [] ->
+          "no findings"
+
+        inline_count > 0 and sidenote_count > 0 ->
+          "#{inline_count} inline comment(s), #{sidenote_count} general note(s)"
+
+        inline_count > 0 ->
+          "#{inline_count} inline comment(s)"
+
+        true ->
+          "#{sidenote_count} general note(s)"
+      end
+
+    event = Yoke.PRReview.Context.review_event(ctx, accepted_findings)
     verdict = Yoke.PRReview.review_verdict(accepted_findings)
-    review_label = if event == "COMMENT", do: "#{verdict} (comment only)", else: verdict
-    post_question = "Submit code review: #{review_label}?"
-    submit_option = "Submit code review: #{review_label}"
+    ownership_notice = Yoke.PRReview.Context.ownership_notice(ctx)
+    review_label = if event == :comment, do: "#{verdict} (comment only)", else: verdict
+    post_question = "Submit code review: #{review_label} — #{count_summary}?"
+    submit_option = "Submit code review: #{review_label} (#{count_summary})"
+
+    if ownership_notice, do: IO.puts(Formatter.format_info(ownership_notice))
 
     post_options = [
       "Skip posting to GitHub (Recommended)",
@@ -3312,27 +3424,18 @@ defmodule Yoke.CLI.Repl do
     if selected_post == submit_option do
       case Yoke.PRReview.post_context_review(ctx, accepted_findings, pr_body, event, review_opts) do
         {:ok, pr_info} ->
-          post_endorsements = Keyword.get(review_opts, :post_endorsements, true)
-          post_inline_comments = Keyword.get(review_opts, :post_inline_comments, true)
+          outcome =
+            case pr_info do
+              %{downgraded_from: "REQUEST_CHANGES"} ->
+                "#{verdict} (posted as a comment: GitHub refuses change requests on your own PR)"
 
-          posted_findings =
-            if post_endorsements,
-              do: accepted_findings,
-              else: Yoke.PRReview.actionable_findings(accepted_findings)
-
-          comments_count =
-            if post_inline_comments do
-              Enum.count(
-                posted_findings,
-                &(&1.file && &1.line && MapSet.member?(ctx.valid_lines, {&1.file, &1.line}))
-              )
-            else
-              0
+              _ ->
+                review_label
             end
 
           IO.puts(
             Formatter.format_success(
-              "Successfully posted code review: #{review_label}, with #{comments_count} inline comment(s) to GitHub PR ##{pr_info.number} (#{pr_info.url})"
+              "Successfully posted code review: #{outcome}, with #{inline_count} inline comment(s) to GitHub PR ##{pr_info.number} (#{pr_info.url})"
             )
           )
 
@@ -3589,6 +3692,22 @@ defmodule Yoke.CLI.Repl do
   # silently shadowed, and a partial/failed write was never reported at all.
   # `Config.put_local/3` patches only the one key in the on-disk file, writes
   # atomically, and returns a result we surface here.
+  defp configure_non_neg_int(key, raw_val, label) do
+    case Integer.parse(String.trim(raw_val)) do
+      {n, ""} when n >= 0 ->
+        persist_local(key, n, "Set #{label} (`#{key}`) to #{n}")
+
+      _ ->
+        IO.puts(
+          Formatter.format_error(
+            "Usage: /config #{key} <non-negative integer> (got #{inspect(String.trim(raw_val))})"
+          )
+        )
+    end
+
+    :continue
+  end
+
   defp persist_local(key, value, success_message) do
     case Yoke.Config.put_local(key, value, ".") do
       {:ok, path} ->
@@ -4054,6 +4173,191 @@ defmodule Yoke.CLI.Repl do
             run_console_command(cmd)
             console_loop(session_pid, session_id, updated_history)
         end
+    end
+  end
+
+  @default_resume_tail_messages 6
+
+  @doc """
+  Prints the tail of the active/resumed conversation to the terminal so the user
+  has immediate context before the next prompt appears.
+  """
+  def print_conversation_tail(session_pid, session_id, opts \\ []) do
+    messages =
+      case safe_get_session_messages(session_pid) do
+        {:ok, msgs} when is_list(msgs) and msgs != [] ->
+          msgs
+
+        _ ->
+          {msgs, _meta} = load_session_from_store(session_id)
+          msgs
+      end
+
+    case format_conversation_tail(messages, opts) do
+      nil ->
+        :ok
+
+      rendered ->
+        Formatter.safe_puts("\n" <> rendered <> "\n")
+        Formatter.flush()
+        :ok
+    end
+  end
+
+  @doc """
+  Formats the tail of a conversation's user/assistant messages for display on
+  session resume. Returns `nil` when there are no conversational messages.
+  """
+  def format_conversation_tail(messages, opts \\ [])
+
+  def format_conversation_tail(messages, opts) when is_list(messages) do
+    limit = Keyword.get(opts, :limit, @default_resume_tail_messages)
+
+    conversational =
+      messages
+      |> Enum.filter(&conversational_message?/1)
+      |> Enum.map(fn msg ->
+        {message_role(msg), extract_message_text(msg)}
+      end)
+      |> Enum.reject(fn {_role, text} -> String.trim(text) == "" end)
+
+    if conversational == [] do
+      nil
+    else
+      total = length(conversational)
+      tail_msgs = Enum.take(conversational, -limit)
+      shown = length(tail_msgs)
+      omitted = total - shown
+
+      dim = Formatter.dim()
+      reset = Formatter.reset()
+      green = Formatter.green()
+      cyan = Formatter.cyan()
+      bold = Formatter.bold()
+      assistant_name = Yoke.Config.assistant_name()
+
+      header_label =
+        if omitted > 0 do
+          "── Conversation tail (last #{shown} of #{total} messages; #{omitted} earlier omitted • /review_conversation for full) ──"
+        else
+          noun = if total == 1, do: "message", else: "messages"
+          "── Conversation tail (#{total} #{noun}) ──"
+        end
+
+      body =
+        tail_msgs
+        |> Enum.with_index()
+        |> Enum.map_join("\n\n", fn {{role, text}, idx} ->
+          is_last? = idx == shown - 1
+          max_lines = if is_last?, do: 30, else: 10
+          max_chars = if is_last?, do: 2_000, else: 600
+          trimmed_text = truncate_tail_message(text, max_lines, max_chars)
+
+          case role do
+            "user" ->
+              if String.contains?(trimmed_text, "\n") do
+                "#{green}#{bold}You:#{reset}\n#{trimmed_text}"
+              else
+                "#{green}#{bold}You:#{reset} #{trimmed_text}"
+              end
+
+            "assistant" ->
+              rendered_md =
+                trimmed_text
+                |> Formatter.format_markdown()
+                |> String.trim_trailing()
+
+              "#{cyan}#{bold}#{assistant_name}:#{reset}\n#{rendered_md}"
+
+            other ->
+              "#{bold}#{other}:#{reset} #{trimmed_text}"
+          end
+        end)
+
+      footer = String.duplicate("─", 76)
+
+      """
+      #{dim}#{header_label}#{reset}
+
+      #{body}
+
+      #{dim}#{footer}#{reset}
+      """
+      |> String.trim_trailing()
+    end
+  end
+
+  def format_conversation_tail(_, _), do: nil
+
+  defp safe_get_session_messages(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      Session.get_messages(pid)
+    else
+      :error
+    end
+  rescue
+    _ -> :error
+  catch
+    :exit, _ -> :error
+  end
+
+  defp safe_get_session_messages(_), do: :error
+
+  defp conversational_message?(msg) when is_map(msg) do
+    message_role(msg) in ["user", "assistant"]
+  end
+
+  defp conversational_message?(_), do: false
+
+  defp message_role(msg) do
+    role = Map.get(msg, "role") || Map.get(msg, :role)
+    if is_atom(role) and not is_nil(role), do: Atom.to_string(role), else: role
+  end
+
+  defp extract_message_text(msg) do
+    content = Map.get(msg, "content") || Map.get(msg, :content) || ""
+
+    cond do
+      is_binary(content) ->
+        String.trim(content)
+
+      is_list(content) ->
+        content
+        |> Enum.map_join("\n", fn
+          %{"text" => t} when is_binary(t) -> t
+          %{text: t} when is_binary(t) -> t
+          other when is_binary(other) -> other
+          _ -> ""
+        end)
+        |> String.trim()
+
+      true ->
+        ""
+    end
+  end
+
+  defp truncate_tail_message(text, max_lines, max_chars) do
+    lines = String.split(text, ~r/\r?\n/)
+
+    {text_by_lines, lines_truncated?} =
+      if length(lines) > max_lines do
+        {lines |> Enum.take(max_lines) |> Enum.join("\n"), true}
+      else
+        {text, false}
+      end
+
+    {final_text, chars_truncated?} =
+      if String.length(text_by_lines) > max_chars do
+        {String.slice(text_by_lines, 0, max_chars), true}
+      else
+        {text_by_lines, false}
+      end
+
+    if lines_truncated? or chars_truncated? do
+      String.trim_trailing(final_text) <>
+        "\n#{Formatter.dim()}… (truncated; run /review_conversation for full message)#{Formatter.reset()}"
+    else
+      final_text
     end
   end
 

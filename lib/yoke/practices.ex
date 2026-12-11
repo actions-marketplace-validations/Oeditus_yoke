@@ -16,13 +16,14 @@ defmodule Yoke.Practices do
 
   @language_indicators %{
     "elixir" => ["mix.exs", "*.ex", "*.exs"],
+    "cure" => ["Cure.toml", "cure.json", "*.cure"],
     "python" => ["pyproject.toml", "setup.py", "requirements.txt", "Pipfile", "*.py"],
     "rust" => ["Cargo.toml", "*.rs"],
     "typescript" => ["tsconfig.json", "*.ts", "*.tsx"],
     "javascript" => ["package.json", "*.js", "*.jsx"],
     "go" => ["go.mod", "*.go"],
     "c" => ["*.c", "*.h"],
-    "cpp" => ["*.cpp", "*.hpp", "*.cc", "*.cxx", "*.hxx", "*.c++"],
+    "cpp" => ["*.cpp", "*.hpp", "*.cc", "*.cxx", "*.hxx", "*.ipp", "*.hh", "*.c++"],
     "java" => ["pom.xml", "build.gradle", "*.java"],
     "kotlin" => ["build.gradle.kts", "*.kt"],
     "ruby" => ["Gemfile", "*.rb"],
@@ -40,6 +41,18 @@ defmodule Yoke.Practices do
       "Document public modules and functions using `@moduledoc` and `@doc`.",
       "Keep functions small, pure, and explicit in error handling (`{:ok, result}` / `{:error, reason}`).",
       "Write unit tests with `ExUnit` covering edge cases and boundary conditions."
+    ],
+    "cure" => [
+      "Follow standard Cure project structure (`Cure.toml`, `lib/`, `proofs/`, `test/`, `bench/`). Place standalone proof modules under `proofs/` (Cure's first-class `proof_paths` root; migrate legacy proofs with `cure migrate --proofs`) and declare `[entry]` in `Cure.toml` for runnable apps.",
+      "Adopt proof-first development: express invariants with refinement/dependent types, `proof` containers, inline `proof name : lhs == rhs` declarations (e.g. `proof sum_ok : 91 + 105 == 196`), `proof chain` equational reasoning, arithmetic/infix propositions (`Equivalent(List(Int), (xs ++ ys) ++ zs, xs ++ (ys ++ zs))` — custom/built-in infix operators `++`, `<>`, `|>` and list literals work directly in type-level positions), and `with <scrut> proof <name>` (convoy pattern) instead of runtime defensive checks.",
+      "Use idiomatic Cure v0.40.0 ergonomics sugar: operator placeholder lambdas (`filter(xs, _ != \"\")`, `map(xs, _ * 2)`, `foldl(xs, 0, _ + _)`), grouped imports (`use Std.{Io, String, List, Map}`), bare `Unit` statements in blocks (no `let _: Unit =`), `const` / `local const` (referenced bare without `()`), parameter destructuring (`fn add(%[a, b]: Tuple(Int, Int))`, `fn sum(Box(a, b): Box)`), tuple literal patterns (including negative literals like `%[-1, -1]`), `matches(expr, Pat)` boolean predicates, multi-line list literals, and `^x` pin patterns (top-level and nested in tuples, lists, records, and ADTs across primitives, `String`, and all `Equatable` types).",
+      "Prefer the pipe operator `|>` for sequential data transformations (depth >= 2), piping directly into bare qualified names (`xs |> Std.List.length`), `match` (`expr |> match ...`), and container-first standard library collections (`Std.Map`, `Std.Set`, `Std.NonEmpty`, `Std.List`, `Std.String`, `Std.Option`, `Std.Result`: e.g. `new() |> put(:a, 1) |> update(:a, 0, _ + 1) |> fetch(:a)`); avoid deeply nested calls and single-use intermediate `let` bindings.",
+      "Respect the `Std.*` vs `Trusted.*` boundary (93 canonical stdlib modules: 86 `Std.*` + 7 `Trusted.*`): keep pure/verified code free of unproved assumptions (`assume`, `sorry`, `admit`), use `Trusted.*` (`Trusted.File`, `Trusted.Env`, `Trusted.Random`, `Trusted.Time`, etc.) for unprovable host/IO operations, and verify with `cure audit trust <Module>` (or `cure audit trust --check` for `Trusted.*` contracts).",
+      "Model stateful protocols and lifecycle transitions explicitly using `fsm` containers with exhaustive transitions, and use exhaustive pattern matching with refined input types instead of partial runtime operations.",
+      "Pay attention to Cure compiler tips (`H001`–`H019`, emitted by `cure check` and `cure compile --hints` / `cure run --hints`): they suggest idiomatic Cure rewrites (`|>`, `|x|>`, `pickup`, `when` guards, `.1`/`.2`, multi-clause `fn`, `rec`, `Std.*`/`Trusted.*` helpers, grouped `use`, etc.). Run `cure explain <H0xx>` for rationale and suppress intentional exceptions with `@allow(:H0xx)`, `@allow(:rule_name)`, or `@allow(:tips)` (or `--no-tips` on CLI).",
+      "Always verify changes with `cure check` (accepts multiple files), `cure compile` (no args compiles the whole `Cure.toml` project), `cure test --doctests`, `cure fmt --check` (fail-closed algebra formatter preserving `### ... ###` fenced doc comments), and `cure verify --strict` (kernel-replayable `.cureproof` verification) before reporting completion.",
+      "When the Cure compiler reports any error (`Eddd`) or tip (`H001`–`H019`) code, run `cure explain <code>` to inspect the exact diagnostic rationale before editing.",
+      "NEVER write or run ad-hoc `python`/`python3` scratch scripts to parse, inspect, edit, or transform Cure code: use `cure_eval`, Cure's native `cure mcp` tools (`mcp_cure_parse_cure`, `mcp_cure_type_check_cure`, `mcp_cure_validate_syntax`, `mcp_cure_compile_cure`, `mcp_cure_get_proof_state`, `mcp_cure_try_tactic`, `mcp_cure_get_stdlib_docs`, `mcp_cure_get_syntax_help` — all allowed by default), `cure` CLI (`cure check`, `cure compile`, `cure fmt`, `cure fix`, `cure explain`, `cure doctor`), and Ragex MetaAST tools (`mcp_ragex_metaast_search`, `mcp_ragex_ast_search`, `mcp_ragex_edit_file`, `mcp_ragex_analyze_file`), which operate directly on Cure's native MetaAST."
     ],
     "python" => [
       "Adhere to PEP 8 formatting guidelines and use type hints where feasible.",
@@ -716,31 +729,15 @@ defmodule Yoke.Practices do
           items = p.items
 
           items =
-            if p.language == "java" do
-              layout = detect_java_layout(cwd)
+            case p.language do
+              "java" ->
+                enrich_java_practices(cwd, items)
 
-              extra =
-                if layout.base_package do
-                  [
-                    "Project root package: `#{layout.base_package}`. All new classes must be placed in `#{layout.base_package}` (never use placeholder packages like `com.example`).",
-                    "Java package declarations MUST strictly mirror directory layout (e.g. `package #{layout.base_package}.service;` must be in `src/main/java/#{String.replace(layout.base_package, ".", "/")}/service/ClassName.java`).",
-                    "Before editing an existing Java class, verify its exact path using symbol definition or file search rather than guessing package folder paths.",
-                    "Always verify compilation of both main and test sources via `run_linter javac` (or `./mvnw test-compile -q` / `./gradlew testClasses -q`) before reporting completion.",
-                    "When editing DTOs, models, or service methods, update all callers (controllers and test classes) across the workspace in the same change set."
-                  ]
-                else
-                  [
-                    "Inspect existing package declarations before creating new classes; do NOT use placeholder packages like `com.example`.",
-                    "Java package declarations MUST strictly mirror directory layout relative to source roots.",
-                    "Before editing an existing Java class, verify its exact path using symbol definition or file search rather than guessing package folder paths.",
-                    "Always verify compilation of both main and test sources via `run_linter javac` (or `./mvnw test-compile -q` / `./gradlew testClasses -q`) before reporting completion.",
-                    "When editing DTOs, models, or service methods, update all callers (controllers and test classes) across the workspace in the same change set."
-                  ]
-                end
+              "cure" ->
+                enrich_cure_practices(cwd, items)
 
-              Enum.uniq(extra ++ items)
-            else
-              items
+              _ ->
+                items
             end
 
           items_text = Enum.map_join(items, "\n", fn item -> "- #{item}" end)
@@ -749,6 +746,139 @@ defmodule Yoke.Practices do
 
       "=== Language Good Practices ===\n\n#{block_text}\n\n===============================\n"
     end
+  end
+
+  defp enrich_java_practices(cwd, items) do
+    layout = detect_java_layout(cwd)
+
+    extra =
+      if layout.base_package do
+        [
+          "Project root package: `#{layout.base_package}`. All new classes must be placed in `#{layout.base_package}` (never use placeholder packages like `com.example`).",
+          "Java package declarations MUST strictly mirror directory layout (e.g. `package #{layout.base_package}.service;` must be in `src/main/java/#{String.replace(layout.base_package, ".", "/")}/service/ClassName.java`).",
+          "Before editing an existing Java class, verify its exact path using symbol definition or file search rather than guessing package folder paths.",
+          "Always verify compilation of both main and test sources via `run_linter javac` (or `./mvnw test-compile -q` / `./gradlew testClasses -q`) before reporting completion.",
+          "When editing DTOs, models, or service methods, update all callers (controllers and test classes) across the workspace in the same change set."
+        ]
+      else
+        [
+          "Inspect existing package declarations before creating new classes; do NOT use placeholder packages like `com.example`.",
+          "Java package declarations MUST strictly mirror directory layout relative to source roots.",
+          "Before editing an existing Java class, verify its exact path using symbol definition or file search rather than guessing package folder paths.",
+          "Always verify compilation of both main and test sources via `run_linter javac` (or `./mvnw test-compile -q` / `./gradlew testClasses -q`) before reporting completion.",
+          "When editing DTOs, models, or service methods, update all callers (controllers and test classes) across the workspace in the same change set."
+        ]
+      end
+
+    Enum.uniq(extra ++ items)
+  end
+
+  defp enrich_cure_practices(cwd, items) do
+    layout = detect_cure_layout(cwd)
+
+    project_line =
+      case {layout.project_name, layout.edition} do
+        {name, edition} when is_binary(name) and is_binary(edition) ->
+          "Cure project `#{name}` (edition `#{edition}`, source roots: #{format_roots(layout.source_roots)})."
+
+        {name, _} when is_binary(name) ->
+          "Cure project `#{name}` (source roots: #{format_roots(layout.source_roots)})."
+
+        _ ->
+          nil
+      end
+
+    compiler_line =
+      if layout.cure_executable do
+        "Cure compiler available (`#{layout.cure_executable}`): use `cure_eval`, `mcp_cure_*` tools (`cure mcp`), Ragex MetaAST tools, and `cure check` / `cure compile --hints` / `cure audit trust <Module>` / `cure test --doctests` / `cure fmt --check` / `cure verify --strict` (never ad-hoc Python scripts); use `cure explain <Eddd|H0xx>` for any compiler error or tip (`H001`–`H019`)."
+      else
+        "Cure CLI was not found in PATH; rely on in-process Ragex MetaAST tools and syntax checks (never ad-hoc Python scripts), keeping types, proofs, ergonomics sugar, and pipes `|>` strictly idiomatic."
+      end
+
+    proof_line =
+      cond do
+        layout.proof_files > 0 ->
+          "Workspace already contains #{layout.proof_files} file(s) with `proof` containers—preserve existing proofs and add companion proofs (preferring `proofs/` when present) for new invariants."
+
+        layout.cure_files > 0 ->
+          "No `proof` containers detected yet across #{layout.cure_files} `.cure` file(s)—introduce `proof` blocks (under `proofs/` or companion modules) and refinement types whenever invariants can be statically verified."
+
+        true ->
+          nil
+      end
+
+    extra = Enum.reject([project_line, compiler_line, proof_line], &is_nil/1)
+    Enum.uniq(extra ++ items)
+  end
+
+  defp format_roots([]), do: "`.`"
+  defp format_roots(roots), do: Enum.map_join(roots, ", ", &"`#{&1}`")
+
+  @doc """
+  Detects Cure project layout, `Cure.toml` (or legacy `cure.json`) manifest metadata,
+  compiler presence, and proof/FSM footprint for a directory.
+  """
+  @spec detect_cure_layout(String.t()) :: map()
+  def detect_cure_layout(cwd \\ ".") do
+    manifest = Yoke.Cure.Compiler.read_manifest(cwd)
+
+    configured_roots =
+      List.wrap(Map.get(manifest, "source_paths", [])) ++
+        List.wrap(Map.get(manifest, "proof_paths", []))
+
+    source_roots =
+      (["lib", "proofs", "src", "test", "bench"] ++ configured_roots)
+      |> Enum.uniq()
+      |> Enum.filter(&File.dir?(Path.join(cwd, &1)))
+
+    cure_files =
+      cwd
+      |> Path.join("**/*.cure")
+      |> Path.wildcard()
+      |> Enum.reject(&ignored_cure_path?(&1, cwd))
+      |> Enum.take(100)
+
+    {proof_files, fsm_files} = count_cure_constructs(cure_files)
+
+    %{
+      project_name: Map.get(manifest, "name"),
+      edition: Map.get(manifest, "edition"),
+      version: Map.get(manifest, "version"),
+      manifest_file: Map.get(manifest, "manifest_file"),
+      has_manifest: map_size(manifest) > 0,
+      source_roots: source_roots,
+      proof_paths: Map.get(manifest, "proof_paths", ["proofs"]),
+      cure_files: length(cure_files),
+      proof_files: proof_files,
+      fsm_files: fsm_files,
+      cure_executable: find_cure_executable()
+    }
+  end
+
+  defp ignored_cure_path?(full_path, cwd) do
+    rel = Path.relative_to(full_path, cwd)
+
+    rel
+    |> Path.split()
+    |> Enum.any?(&hidden_or_build_dir?/1)
+  end
+
+  defp count_cure_constructs(files) do
+    Enum.reduce(files, {0, 0}, fn file, {proofs, fsms} ->
+      case File.read(file) do
+        {:ok, content} ->
+          has_proof = Regex.match?(~r/^\s*proof\s+(?:[A-Z]|[a-z_][A-Za-z0-9_]*\s*:)/m, content)
+          has_fsm = Regex.match?(~r/^\s*fsm\s+[A-Z]/m, content)
+          {proofs + if(has_proof, do: 1, else: 0), fsms + if(has_fsm, do: 1, else: 0)}
+
+        _ ->
+          {proofs, fsms}
+      end
+    end)
+  end
+
+  defp find_cure_executable do
+    Yoke.Cure.Compiler.executable()
   end
 
   @doc """

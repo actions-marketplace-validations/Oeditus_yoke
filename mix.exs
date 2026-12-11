@@ -8,7 +8,7 @@ defmodule Yoke.MixProject do
   def project do
     [
       app: :yoke,
-      version: "0.31.2",
+      version: "0.36.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
@@ -89,15 +89,17 @@ defmodule Yoke.MixProject do
       {:typle, "~> 0.5"},
       {:lfe, "~> 2.2"},
       ragex_dep(),
-      {:dllb, "~> 0.9"},
+      {:dllb, "~> 0.10"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:oeditus_credo, "~> 0.11", only: [:dev, :test], runtime: false},
       {:propwise, "~> 0.4", only: [:dev, :test], runtime: false},
+      # Development/test only: `Ragex.Analysis.Prisma` shells out to `mix prisma`
+      {:prisma, "~> 0.2", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.18", only: :test, runtime: false},
       # Scans mix.lock for known security vulnerabilities (`mix deps.audit`)
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
-    ] ++ embeddings_deps()
+    ] ++ metastatic_dep() ++ embeddings_deps()
   end
 
   # Opt-in source override for validating fixes before an Md Hex release.
@@ -111,8 +113,16 @@ defmodule Yoke.MixProject do
   # Opt-in source override for validating changes before a Ragex Hex release.
   defp ragex_dep do
     case System.get_env("LOCAL_RAGEX") do
-      nil -> {:ragex, "~> 0.46"}
+      nil -> {:ragex, "~> 0.48"}
       path -> {:ragex, path: Path.expand(path), override: true}
+    end
+  end
+
+  # Opt-in source override for validating changes before a Metastatic Hex release.
+  defp metastatic_dep do
+    case System.get_env("LOCAL_METASTATIC") do
+      nil -> []
+      path -> [{:metastatic, path: Path.expand(path), override: true}]
     end
   end
 

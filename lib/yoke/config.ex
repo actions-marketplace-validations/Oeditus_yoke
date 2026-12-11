@@ -21,6 +21,12 @@ defmodule Yoke.Config do
     "enable_context_gauge" => true,
     "enable_file_picker" => true,
     "enable_code_highlighting" => true,
+    # Thresholds above which a pasted clipboard fragment collapses into a
+    # compact "📋 [N lines]" / "📋 [N chars]" placeholder chip in the CLI
+    # line editor instead of being inserted as plain inline text.
+    # Defaults: up to 3 lines (so 4+ lines collapse) and up to 1000 chars.
+    "paste_inline_max_lines" => 3,
+    "paste_inline_max_chars" => 1000,
     # Switches the idle status bar's toggleable segment from the token/cost
     # gauge to a compact "id + message count" line (toggle: Ctrl+B or
     # `/config toggle compact_status_bar`).
@@ -122,7 +128,12 @@ defmodule Yoke.Config do
     "review_poster_icon" => "\u{1FAA2}",
     # Run Elixir language plugins (oeditus_credo, propwise, credo) on diffs during
     # code reviews and project audits. Set to false (or pass --no-elixir-plugins) to opt out.
-    "elixir_plugins" => true
+    "elixir_plugins" => true,
+    # Hard-block raw shell commands that have dedicated Ragex / Yoke tool analogs
+    # (sed, awk, cat, head, tail, grep, rg, ag, find, ls, tree, wc, etc.) when invoked
+    # directly (or after `cd <dir> &&`) through the LLM `bash` tool. Legitimate build/test
+    # pipelines such as `mix test | tail -n 30` remain allowed. Set to false to opt out.
+    "enforce_bash_analogs" => true
   }
 
   @doc "Returns the configured project languages list or nil if auto-detection should be used."
@@ -264,6 +275,20 @@ defmodule Yoke.Config do
     boolean_opt(load_config(cwd), "explicit_questions_enabled", true)
   end
 
+  @doc """
+  Returns true when runtime enforcement of dedicated Ragex / Yoke tool analogs
+  over raw bash commands (`sed`, `cat`, `grep`, `find`, `ls`, etc.) is enabled.
+  Default: `true` (opt-out via `"enforce_bash_analogs": false` in config or
+  `Application.put_env(:yoke, :enforce_bash_analogs, false)`).
+  """
+  @spec enforce_bash_analogs?(String.t()) :: boolean()
+  def enforce_bash_analogs?(cwd \\ ".") do
+    case Application.get_env(:yoke, :enforce_bash_analogs) do
+      val when is_boolean(val) -> val
+      _ -> boolean_opt(load_config(cwd), "enforce_bash_analogs", true)
+    end
+  end
+
   @doc "Returns the built-in default value for a configuration key."
   def default_config_value(key), do: Map.get(@default_config, key)
 
@@ -273,7 +298,7 @@ defmodule Yoke.Config do
   @doc "Loads combined configuration (global + workspace override)."
   def load_config(cwd \\ ".") do
     global_cfg = read_json_config(global_config_path())
-    local_cfg = read_json_config(local_config_path(cwd))
+    local_cfg = read_json_config(local_config_path(cwd || "."))
 
     merged_cfg = Map.merge(global_cfg, local_cfg)
 

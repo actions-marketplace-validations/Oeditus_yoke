@@ -15,7 +15,7 @@ defmodule Yoke.PRReview do
 
   @doc "Builds a review request solely from pinned evidence and explicit review guidance."
   def review_prompt(context, peer_comments \\ [], opts \\ []) do
-    plugin_section = elixir_plugins_section(context, opts)
+    plugin_section = elixir_plugins_section(context, opts) <> cure_plugins_section(context, opts)
 
     """
     Review the committed diff below. Base: #{context.base} (#{context.base_sha}).
@@ -72,6 +72,29 @@ defmodule Yoke.PRReview do
     end
   end
 
+  defp cure_plugins_section(context, opts) do
+    report =
+      case Keyword.get(opts, :cure_plugin_report) do
+        %{} = precomputed ->
+          precomputed
+
+        nil ->
+          {:ok, res} =
+            Yoke.CurePlugins.run_on_diff(context.cwd,
+              base_ref: context.merge_base,
+              changed_files: MapSet.to_list(context.changed_paths),
+              cure_plugins: Keyword.get(opts, :cure_plugins)
+            )
+
+          res
+      end
+
+    case Yoke.CurePlugins.format_for_prompt(report) do
+      "" -> ""
+      formatted -> "<cure_plugins>\n#{formatted}\n</cure_plugins>\n"
+    end
+  end
+
   @doc """
   Parses `/review` command arguments into positional target args and merged tuning options.
   """
@@ -116,10 +139,19 @@ defmodule Yoke.PRReview do
   def post_context_review(context, findings, body, event \\ :derived, opts \\ []) do
     with :ok <- Yoke.PRReview.Context.verify_current(context),
          :ok <- Yoke.PRReview.Context.validate_findings(findings, context) do
+      requested_event = requested_review_event(findings, event)
+      published_event = published_review_event(context, findings, event)
+
       payload =
         findings
-        |> build_atomic_review_payload(body, event, context.valid_lines, opts)
+        |> build_atomic_review_payload(
+          body,
+          published_event,
+          context.valid_lines,
+          opts
+        )
         |> Map.put("commit_id", context.head_sha)
+        |> record_downgrade(requested_event)
 
       with {:ok, result} <- post_atomic_review(context.pr_number, payload, context.cwd),
            :ok <- maybe_dismiss_change_requests(context, findings, payload, result) do
@@ -128,13 +160,42 @@ defmodule Yoke.PRReview do
     end
   end
 
+  # The verdict the findings themselves call for, independent of who authored the PR.
+  defp requested_review_event(findings, :derived), do: review_event(findings)
+
+  defp requested_review_event(_findings, event), do: normalize_review_event(event)
+
+  # A change request on a PR authored by the reviewing account is rejected by
+  # GitHub, so the author-relative event is resolved from the pinned context.
+  defp published_review_event(context, findings, :derived),
+    do: Yoke.PRReview.Context.review_event(context, findings)
+
+  defp published_review_event(context, findings, event) do
+    case normalize_review_event(event) do
+      "REQUEST_CHANGES" -> Yoke.PRReview.Context.review_event(context, findings, :approve)
+      other -> other
+    end
+  end
+
+  defp record_downgrade(payload, requested_event) do
+    if requested_event == "REQUEST_CHANGES" and payload["event"] == "COMMENT",
+      do: Map.put(payload, "downgraded_from", requested_event),
+      else: payload
+  end
+
+  # A downgraded change request is not a clean pass, so it must never dismiss an
+  # earlier one. The guard lives in `ReviewDismissal`; this keeps the call site
+  # honest about reaching it.
   defp maybe_dismiss_change_requests(context, findings, payload, result) do
-    if payload["event"] == "COMMENT" and actionable_findings(findings) == [] do
+    if payload["event"] == "COMMENT" and
+         (actionable_findings(findings) == [] or downgraded?(payload)) do
       ReviewDismissal.dismiss(context, result)
     else
       :ok
     end
   end
+
+  defp downgraded?(payload), do: Map.has_key?(payload, "downgraded_from")
 
   @type finding :: %{
           id: integer(),
@@ -157,10 +218,19 @@ defmodule Yoke.PRReview do
 
     """
 
-    ### 7. Structured Findings Payload
-    At the end of your response, output exactly one <findings>JSON array</findings> payload.
-    Do not wrap it in a Markdown fence. A legacy ```json findings block is supported
-    for compatibility, but the <findings> envelope is preferred.
+    ### 7. Recording & Structured Findings Payload
+    Preferred workflow: as you verify each finding, call `record_finding` immediately.
+    `record_finding` validates schema and RIGHT-side diff line anchoring on the spot,
+    and `withdraw_finding` lets you drop a finding cleanly if later evidence disproves it.
+    Use `list_findings` to review what you have recorded before finishing.
+    When you have recorded findings with `record_finding`, simply end with a concise
+    review summary — you do NOT need to repeat the JSON array (and do NOT emit an empty
+    `<findings>[]</findings>` if you recorded findings).
+
+    Alternatively (or if tools are disabled), output at the end of your response exactly
+    one <findings>JSON array</findings> payload. Do not wrap it in a Markdown fence. A
+    legacy ```json findings block is supported for compatibility, but the <findings>
+    envelope is preferred.
     Each object in the array MUST have the following structure:
     <findings>
     [
@@ -267,6 +337,10 @@ defmodule Yoke.PRReview do
   @doc """
   Selects the GitHub event from actionable findings. A clean code review is
   published as a COMMENT, not a formal PR approval that can satisfy merge rules.
+
+  This is the permission-independent decision. When the reviewing account also
+  authored the PR, use `Yoke.PRReview.Context.review_event/3`, which degrades a
+  change request to a comment that GitHub accepts.
   """
   def review_event(findings) do
     if actionable_findings(findings) == [], do: "COMMENT", else: "REQUEST_CHANGES"
@@ -320,31 +394,37 @@ defmodule Yoke.PRReview do
     res =
       QuestionPrompt.ask_single_question(question, options, false, true, progress: {idx, total})
 
-    selected =
-      case res do
-        %{selected: [choice | _]} -> choice
-        %{custom: custom} when is_binary(custom) -> custom
-        _ -> "Accept"
-      end
+    case res do
+      %{cancelled: true} ->
+        {:ok, Enum.reverse(accepted), Enum.reverse(declined) ++ [f | rest]}
 
-    cond do
-      String.contains?(selected, "Accept ALL") or String.contains?(selected, "Accept All") ->
-        all_remaining_accepted = [f | rest]
-        {:ok, Enum.reverse(accepted) ++ all_remaining_accepted, Enum.reverse(declined)}
+      _ ->
+        selected =
+          case res do
+            %{selected: [choice | _]} -> choice
+            %{custom: custom} when is_binary(custom) -> custom
+            _ -> "Decline"
+          end
 
-      String.contains?(selected, "Decline ALL") or String.contains?(selected, "Decline All") ->
-        all_remaining_declined = [f | rest]
-        {:ok, Enum.reverse(accepted), Enum.reverse(declined) ++ all_remaining_declined}
+        cond do
+          String.contains?(selected, "Accept ALL") or String.contains?(selected, "Accept All") ->
+            all_remaining_accepted = [f | rest]
+            {:ok, Enum.reverse(accepted) ++ all_remaining_accepted, Enum.reverse(declined)}
 
-      String.contains?(selected, "Edit") ->
-        edited_f = edit_finding_interactively(f)
-        review_loop(rest, idx + 1, total, [edited_f | accepted], declined)
+          String.contains?(selected, "Decline ALL") or String.contains?(selected, "Decline All") ->
+            all_remaining_declined = [f | rest]
+            {:ok, Enum.reverse(accepted), Enum.reverse(declined) ++ all_remaining_declined}
 
-      String.starts_with?(selected, "Accept") or String.contains?(selected, "Accept") ->
-        review_loop(rest, idx + 1, total, [f | accepted], declined)
+          String.contains?(selected, "Edit") ->
+            edited_f = edit_finding_interactively(f)
+            review_loop(rest, idx + 1, total, [edited_f | accepted], declined)
 
-      true ->
-        review_loop(rest, idx + 1, total, accepted, [f | declined])
+          String.starts_with?(selected, "Accept") or String.contains?(selected, "Accept") ->
+            review_loop(rest, idx + 1, total, [f | accepted], declined)
+
+          true ->
+            review_loop(rest, idx + 1, total, accepted, [f | declined])
+        end
     end
   end
 
@@ -394,6 +474,13 @@ defmodule Yoke.PRReview do
         _ -> Formatter.gray() <> String.upcase(to_string(f.severity)) <> Formatter.reset()
       end
 
+    kind_label =
+      if endorsement?(f) do
+        Formatter.green() <> "ENDORSEMENT (observation only)" <> Formatter.reset()
+      else
+        Formatter.bold() <> "ISSUE" <> Formatter.reset()
+      end
+
     location =
       cond do
         f.file && f.line -> "#{f.file}:#{f.line}"
@@ -412,7 +499,7 @@ defmodule Yoke.PRReview do
     card = """
     #{Formatter.cyan()}╭─ 󰋗 Finding #{idx}/#{total} ───────────────────────────────────────────╮#{Formatter.reset()}
     │ #{Formatter.bold()}Title:#{Formatter.reset()} #{f.title}
-    │ #{Formatter.bold()}Location:#{Formatter.reset()} #{location}  [Severity: #{severity_colored}]
+    │ #{Formatter.bold()}Location:#{Formatter.reset()} #{location}  [Kind: #{kind_label}]  [Severity: #{severity_colored}]
     │ #{Formatter.bold()}Description:#{Formatter.reset()} #{f.description}#{fix_block}
     #{Formatter.cyan()}╰─────────────────────────────────────────────────────────────╯#{Formatter.reset()}
     """
@@ -476,6 +563,9 @@ defmodule Yoke.PRReview do
 
   @doc """
   Builds the Markdown body for the GitHub PR comment/review.
+
+  Pass `:ownership_notice` to explain a downgraded change request, for example when
+  the reviewing account authored the pull request.
   """
   def build_pr_comment_body(accepted_findings, _fix_prompt \\ "", opts \\ []) do
     post_endorsements = Keyword.get(opts, :post_endorsements, true)
@@ -535,13 +625,19 @@ defmodule Yoke.PRReview do
           ""
         end
 
+      notice =
+        case Keyword.get(opts, :ownership_notice) do
+          notice when is_binary(notice) and notice != "" -> "\n> #{notice}\n"
+          _ -> ""
+        end
+
       """
       #{header}
 
       **Code review: #{review_verdict(accepted_findings)}**
 
       #{summary}
-      #{robot_block}
+      #{notice}#{robot_block}
       #{ReviewDismissal.marker()}
       """
       |> Markdown.sanitize_review_body()
@@ -805,31 +901,65 @@ defmodule Yoke.PRReview do
                     %{}
                 end
 
-              {:ok,
-               Map.merge(
-                 %{number: pr_num, url: pr_info.url, event: payload["event"]},
-                 identity
-               )}
+              result =
+                Map.merge(
+                  %{number: pr_num, url: pr_info.url, event: payload["event"]},
+                  identity
+                )
+
+              {:ok, mark_downgrade(result, payload)}
 
             {err, _code} ->
               File.rm(temp_file)
 
-              # If atomic reviews fail (e.g. invalid line number rejection), fall back to top-level PR comment
-              if is_binary(payload["commit_id"]) or payload["event"] != "COMMENT" do
-                {:error,
-                 "GitHub rejected the review: #{String.trim(err)}. No fallback comment was posted."}
-              else
-                case post_to_github_pr(target_or_head, payload["body"], cwd) do
-                  {:ok, res} ->
-                    {:ok, Map.put(res, :fallback_comment, true)}
+              # If atomic reviews fail (e.g. invalid line number rejection), fall back to top-level PR comment.
+              # A review GitHub refuses on ownership grounds may be retried once as a
+              # plain comment, because no other event can carry the same findings.
+              cond do
+                payload["event"] != "COMMENT" and not ownership_rejection?(err) ->
+                  {:error,
+                   "GitHub rejected the review: #{String.trim(err)}. No fallback comment was posted."}
 
-                  {:error, fallback_err} ->
-                    {:error,
-                     "Atomic review failed: #{String.trim(err)}; fallback comment failed: #{fallback_err}"}
-                end
+                payload["commit_id"] != nil and not ownership_rejection?(err) ->
+                  {:error,
+                   "GitHub rejected the review: #{String.trim(err)}. No fallback comment was posted."}
+
+                true ->
+                  case post_to_github_pr(target_or_head, payload["body"], cwd) do
+                    {:ok, res} ->
+                      {:ok,
+                       res
+                       |> Map.put(:fallback_comment, true)
+                       |> Map.put_new(:event, "COMMENT")
+                       |> mark_downgrade(payload)
+                       |> mark_ownership_downgrade(payload, err)}
+
+                    {:error, fallback_err} ->
+                      {:error,
+                       "Atomic review failed: #{String.trim(err)}; fallback comment failed: #{fallback_err}"}
+                  end
               end
           end
         end
+    end
+  end
+
+  # Records that a change request was published as a comment, so downstream
+  # consumers never mistake a downgraded verdict for a clean review.
+  defp mark_downgrade(result, %{"event" => "COMMENT", "downgraded_from" => from})
+       when is_binary(from),
+       do: Map.put(result, :downgraded_from, from)
+
+  defp mark_downgrade(result, _payload), do: result
+
+  # GitHub refused the change request because the reviewing account authored the
+  # PR. The published comment is still a change request in substance, so record it
+  # as downgraded and never let it dismiss an earlier one.
+  defp mark_ownership_downgrade(result, payload, err) do
+    if payload["event"] == "REQUEST_CHANGES" and ownership_rejection?(err) do
+      Map.put(result, :downgraded_from, "REQUEST_CHANGES")
+    else
+      result
     end
   end
 
@@ -894,6 +1024,34 @@ defmodule Yoke.PRReview do
           {:error, err} ->
             {:error, err}
         end
+    end
+  end
+
+  @doc """
+  Returns true when GitHub refused a review because the reviewing account also
+  authored the pull request.
+  """
+  def ownership_rejection?(message) when is_binary(message) do
+    String.contains?(String.downcase(message), "your own pull request")
+  end
+
+  def ownership_rejection?(_message), do: false
+
+  @doc """
+  Returns the login of the authenticated GitHub account, or `nil` when it cannot
+  be determined. Installation tokens do not support this endpoint, so a failure is
+  never fatal; callers must treat `nil` as an unknown identity.
+  """
+  def current_user(cwd \\ ".") do
+    case System.cmd("gh", ["api", "user", "--jq", ".login"], cd: cwd, stderr_to_stdout: true) do
+      {out, 0} ->
+        case String.trim(out) do
+          "" -> nil
+          login -> login
+        end
+
+      {_out, _code} ->
+        nil
     end
   end
 
@@ -1363,8 +1521,6 @@ defmodule Yoke.PRReview do
     (backticked ++ snake_case ++ camel_case ++ dotted)
     |> MapSet.new()
   end
-
-  defp extract_code_identifiers(_), do: MapSet.new()
 
   defp extract_significant_words(text) when is_binary(text) do
     text

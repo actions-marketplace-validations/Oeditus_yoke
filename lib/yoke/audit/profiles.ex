@@ -11,7 +11,7 @@ defmodule Yoke.Audit.Profiles do
   @default_ignore_dirs ~w(deps _build node_modules .git .elixir_ls target build dist .yoke tmp .venv venv __pycache__)
 
   @default_lockfiles ~w(
-    mix.lock Cargo.lock package-lock.json pnpm-lock.yaml yarn.lock
+    mix.lock Cure.lock cure.lock Cargo.lock package-lock.json pnpm-lock.yaml yarn.lock
     bun.lock bun.lockb poetry.lock uv.lock Pipfile.lock go.sum Gemfile.lock
   )
 
@@ -35,6 +35,34 @@ defmodule Yoke.Audit.Profiles do
       ],
       lockfiles: ["mix.lock"],
       gate_detector: :mix_aliases
+    },
+    "cure" => %{
+      source_globs: ["lib/**/*.cure", "proofs/**/*.cure", "src/**/*.cure"],
+      test_globs: ["test/**/*_test.cure", "test/**/*.cure"],
+      test_mapping: :cure,
+      inline_test_regex: nil,
+      tools: [
+        %{
+          key: :formatter,
+          label: "Formatter (cure fmt)",
+          files: ["Cure.toml", "cure.json"],
+          builtin: true
+        },
+        %{
+          key: :typechecker,
+          label: "Type & Proof Checker (cure check)",
+          files: ["Cure.toml", "cure.json"],
+          builtin: true
+        },
+        %{
+          key: :static_analysis,
+          label: "Zero-Trust Proof Audit (cure audit trust)",
+          files: ["Cure.toml", "cure.json"],
+          builtin: true
+        }
+      ],
+      lockfiles: ["Cure.lock", "cure.lock"],
+      gate_detector: :cure_gates
     },
     "rust" => %{
       source_globs: ["src/**/*.rs", "crates/*/src/**/*.rs", "examples/**/*.rs", "benches/**/*.rs"],
@@ -271,7 +299,20 @@ defmodule Yoke.Audit.Profiles do
       gate_detector: :task_runners
     },
     "cpp" => %{
-      source_globs: ["src/**/*.cpp", "src/**/*.hpp", "src/**/*.cc", "include/**/*.hpp"],
+      source_globs: [
+        "src/**/*.cpp",
+        "src/**/*.hpp",
+        "src/**/*.cc",
+        "src/**/*.cxx",
+        "src/**/*.hxx",
+        "src/**/*.ipp",
+        "src/**/*.hh",
+        "include/**/*.hpp",
+        "include/**/*.hxx",
+        "include/**/*.ipp",
+        "include/**/*.hh",
+        "include/**/*.h"
+      ],
       test_globs: ["tests/**/*.cpp", "test/**/*.cpp"],
       test_mapping: nil,
       inline_test_regex: nil,
@@ -357,6 +398,16 @@ defmodule Yoke.Audit.Profiles do
     if String.ends_with?(relative_path, ".go") and
          not String.ends_with?(relative_path, "_test.go") do
       String.replace_suffix(relative_path, ".go", "_test.go")
+    end
+  end
+
+  def expected_test_path(relative_path, :cure) do
+    if String.ends_with?(relative_path, ".cure") and
+         not String.ends_with?(relative_path, "_test.cure") do
+      relative_path
+      |> String.replace_prefix("lib/", "test/")
+      |> String.replace_prefix("src/", "test/")
+      |> String.replace_suffix(".cure", "_test.cure")
     end
   end
 
@@ -551,5 +602,13 @@ defmodule Yoke.Audit.Profiles do
 
   defp run_gate_detector(cwd, :task_runners) do
     Enum.filter(@task_runner_files, &File.exists?(Path.join(cwd, &1)))
+  end
+
+  defp run_gate_detector(cwd, :cure_gates) do
+    manifest_gate =
+      ["Cure.toml", "cure.json"]
+      |> Enum.filter(&File.regular?(Path.join(cwd, &1)))
+
+    manifest_gate ++ run_gate_detector(cwd, :task_runners)
   end
 end

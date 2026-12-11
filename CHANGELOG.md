@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.36.0] - 2026-12-09
+
+### Added
+
+- **Cure v0.40.0 language & toolchain support**:
+  - Updated Cure project detection, `Cure.toml` manifest parsing (with legacy `cure.json` fallback), `Cure.lock` tracking, `/doctor` diagnostics, and audit profiles for Cure's first-class `proofs/` source-root tier (`[project] proof_paths`).
+  - Updated Cure good practices (`Yoke.Practices`) and `docs/CURE_SUPPORT.md` for Cure v0.40.0 idioms: type-level custom and built-in infix operators (`++`, `<>`, `|>`) and list literals inside `Equivalent(...)` / indexed ADTs / `typealias`, expanded `^x` pin patterns (top-level and nested across primitives, `String`, and `Equatable`), operator placeholder lambdas (`_ != ""`, `_ * 2`, `_ + _`), pipe into bare qualified names and `match`, container-first `Std.Map`/`Std.Set`/`Std.NonEmpty`, grouped `use Std.{...}`, bare `Unit` statements, `const`/`local const`, inline `proof name : lhs == rhs`, parameter destructuring, tuple literal patterns, `matches(expr, Pat)`, fenced `### ... ###` doc comments, 93 canonical stdlib modules (86 `Std.*` + 7 `Trusted.*`), and compiler tips (`H001`–`H019` with `@allow`).
+  - **In-process Compiler Tips (`Yoke.Cure.Checks.Tips`)**: Runs Cure v0.40.0's `Cure.Compiler.Tips.analyze/2` (`H001`–`H019`) directly inside the BEAM via `Ragex.Cure.Loader` with zero subprocess overhead, configurable via `"enable_tips"` in `.yoke/config.json` and deduplicated against `Yoke.Cure.Checks.Pipes` on `H002`.
+  - **First-class `"cure"` workflow (`Yoke.Workflow`)**: Bundled a `"cure"` workflow alongside `"elixir"` (`yoke/cure` branch → task summary → parallel split → companion proofs + `cure test --doctests` + docs → Cure verification gate `cure fmt --check` / `cure check` / `cure verify --strict` → commit), with Cure-aware `Steps.TestsAndDocs` and `Steps.Lint`.
+  - **Write-time auto-check & mechanical Cure fixer**: Wired `auto_check_on_write` into `write_file` / `replace_file` to append non-blocking `cure check` diagnostics and `H001`–`H019` tips on save; wired `Pipes.rewrite_pipes/2` (`cure.pipe.nested_calls` / `H002`) and mechanical `cure fmt` formatting into `Yoke.Linter.Fixer`, and taught `Yoke.Linter.Parser` to parse bare `cure fmt --check` paths.
+  - **Extended `Yoke.Cure.Compiler` & `/linter` commands**: Added multi-file `check/2` and `tips: false` (`--no-tips`), project-wide `compile/2` with `hints: true` (`--hints`), `audit_trust/2` flags (`--path`, `--format`, `--strict`, `--target`), `audit_trust_check/1` (`cure audit trust --check`), `doctor/1`, `fmt_check/2` modes (`:safe`, `:aggressive`, `:ast`), `migrate_proofs/1` (`cure migrate --proofs [--dry-run]`), `extract_tip_codes/1`, and `/linter` subcommands `cure_trust_check` and `cure_migrate_proofs`.
+  - **Proof-assistant ergonomics**: Added `mode: "explain"` and optional `hints` control to `cure_eval` for zero-roundtrip `cure explain <Eddd|H0xx>` lookups; automatically append a hint directing the agent to `mcp_cure_get_proof_state` and `mcp_cure_try_tactic` when compiler diagnostics report open proof holes (`?goal`, `unsolved goal`) or tactic failures.
+- **`/btw` side-question command**: Ask quick side questions in the REPL without cluttering or derailing the main conversation context.
+- **Configurable paste-collapse thresholds**: Customize when large pasted blocks collapse in the CLI line editor.
+- **Python scratch-script churn detection**: Added loop-break detection in `Yoke.Brain.AgentLoop` and targeted guidance in `Yoke.Brain.Session` to stop ad-hoc `/tmp/*.py` / `python3 -c` iteration cycles in favor of workspace tools, Ragex MetaAST tools, `cure_eval`, and `cure mcp`.
+
+### Changed
+
+- **Cure tools allowed by default**: `Yoke.Brain.Session.tool_permitted?/3` and `confirm_tool_with_user/4` now allow all Cure-specific tools (`cure_eval`, `mcp_cure_*`, `cure_*`, `cure`) by default (mirroring `ragex_tool?/1` while still honoring explicit `"deny"` policies and workspace sandboxing), and `Yoke.Brain.AgentLoop.non_standard_tool?/1` treats them as standard tools so normal type-check/tactic iteration never trips the circuit breaker.
+- **Batched `Yoke.CurePlugins` & richer proof metrics**: `cure_check` now batches all changed `.cure` files into a single multi-file `cure check` invocation; `cure_trust` automatically runs `cure audit trust --check` whenever `Trusted.*` modules/files change; `Yoke.Cure.AST.summarize/1`, `Yoke.Cure.Checks.Proofs`, `Yoke.Practices.count_cure_constructs/1`, and `Yoke.CurePlugins` now recognize inline `proof name : lhs == rhs` declarations and report `inline_proofs` and `tips` counts.
+- **Auto-start `cure mcp` in Cure workspaces**: `Yoke.MCP.ServerManager` automatically starts the native `cure mcp` server when entering a Cure project with `auto_mcp: true` (default).
+- **Updated dependencies**: Bumped `metastatic` to `0.48.0` and `ragex` to `0.49.0` for full Cure v0.40.0 MetaAST support.
+
+### Fixed
+
+- **Symlinked `cure` executable resolution**: `Yoke.Cure.Compiler.executable/0` resolves symlinks (including parent directory symlinks) so Erlang's escript archive loader reliably boots `cure_escript:main/1`.
+- **Self-authored PR review guard**: Never submit a "request changes" review on a pull request authored by the reviewing account.
+
+## [0.35.0] - 2026-12-02
+
+### Added
+
+- **Cure project detection and toolchain diagnostics**: Detect `cure.json` and `.cure` sources, supply Cure-specific development practices and workspace context, preserve `CURE_HOME` and `CURE_ESCRIPT` for subprocesses, and report Cure toolchain availability in `/doctor`.
+- **Native Cure MetaAST and write-time validation**: Added `Yoke.Cure.AST` for parsing, traversal, transformation, and source summaries through the Cure/Ragex toolchain. Validate `.cure` changes before `write_file` and `replace_file` write them to disk.
+- **Cure proof and pipe checks**: Detect unproved assumptions, potentially unguarded partial operations, missing companion proofs, and non-idiomatic nested calls. Rewrite eligible call chains into pipelines using source spans while preserving surrounding comments and formatting.
+- **Tiered Cure compiler and lint integration**: Wrap compiler checks, formatting, doctests, strict verification, trust audits, fixes, and `cure explain` diagnostics. Expose the checks through interactive linters and headless `yoke lint`, with automatic explanations for compiler error codes.
+- **Cure MCP, review plugins, and auditing**: Start the native `cure mcp` server in eligible Cure workspaces, run Cure-specific diff checks in reviews and audits, report proof-coverage metrics, and provide a Cure audit profile. The `cure_eval` tool checks or runs snippets in isolated temporary files. See [Cure Language Support](docs/CURE_SUPPORT.md).
+- **Incremental review findings**: Record, list, and withdraw findings during a review so verified issues and endorsements can be tracked as the review proceeds.
+
+### Changed
+
+- **Consistent Cure tool naming**: Expose the snippet-evaluation tool as `cure_eval` throughout tool registration, agent-loop handling, documentation, and ecosystem tests.
+- **Pinned development toolchain**: Added `mise.toml` selecting Elixir `1.21.0-rc.0` for OTP 29.
+- **Review feedback and cancellation**: Improve finding-validation diagnostics and endorsement labeling. Cancelling an interactive review declines the current and remaining findings instead of continuing to prompt.
+
+### Fixed
+
+- **Global tool-permission persistence**: Recognize permission choices naming `~/.yoke` as global rather than treating them as one-time decisions. Added regression coverage for every permission option exposed by the session.
+
 ## [0.31.1] - 2026-11-25
 
 ### Added
@@ -65,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Event-driven lock waiting and job monitoring**: Replaced polling-based resource lock waiting in `Yoke.TaskEngine.Orchestrator` with `Registry`-dispatched `{:lock_released, resource_key}` notifications and improved process `:DOWN` monitoring in `Yoke.TaskEngine.JobManager`.
 - **LMML 0.3 integration**: Updated `:lmml` to `~> 0.3` and streamlined LMML narrative-to-Markdown export in `Yoke.Brain.Session` and `Yoke.Brain.SessionLmml`.
 
+[0.35.0]: https://github.com/Oeditus/yoke/compare/v0.34.0...v0.35.0
 [0.31.1]: https://github.com/Oeditus/yoke/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/Oeditus/yoke/compare/v0.29.0...v0.31.0
 [0.29.0]: https://github.com/Oeditus/yoke/compare/v0.28.0...v0.29.0

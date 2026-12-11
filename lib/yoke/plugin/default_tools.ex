@@ -2,8 +2,6 @@ defmodule Yoke.Plugin.DefaultTools do
   @moduledoc false
   @behaviour Yoke.Plugin.Behaviour
 
-  alias Metastatic.Adapters.Go.Subprocess, as: GoSubprocess
-
   @grep_ignored_dirs ~w(node_modules _build deps .git .elixir_ls .yoke .ragex .cache dist)
   @grep_binary_exts ~w(.beam .png .jpg .jpeg .gif .ico .svg .woff .woff2 .ttf .eot .zip .tar .gz .redb .dump .so .dylib .exe .dll)
 
@@ -13,7 +11,7 @@ defmodule Yoke.Plugin.DefaultTools do
   @impl true
   def description,
     do:
-      "Provides default workspace tools: read_file, read_files, write_file, replace_file, list_dir, bash, elixir_eval, ask_question, and import_session."
+      "Provides default workspace tools: read_file, read_files, write_file, replace_file, list_dir, bash, elixir_eval, cure_eval, ask_question, and import_session."
 
   @impl true
   def tools do
@@ -101,7 +99,7 @@ defmodule Yoke.Plugin.DefaultTools do
       %{
         name: "bash",
         description:
-          "Execute a shell bash command and return standard output / error. User toolchain paths (~/.asdf/shims, ~/.cargo/bin, ERL_HOME) are automatically loaded. FALLBACK TOOL ONLY: You MUST call dedicated tools (Ragex RAG/MCP tools, file tools, git tools) instead of plain bash whenever possible. Plain bash is reserved strictly for build/test runners (`mix compile`, `mix test`, `cargo build`) or commands with no dedicated tool equivalent. Pass `async: true` for long-running build/test tasks to run them in the background without blocking. Returns a job ID immediately when `async: true` and automatically records a completion message to the session when finished. You can check progress with `job_status`. Do NOT run polling bash loops (`pgrep`, `sleep`). STRICT RESTRICTION: Do NOT use bash with grep, sed, find, cat, head, tail, xargs, or git for code searching, symbol finding, reading, or editing file content -- use read_file (with start_line/end_line), read_files, grep_search, replace_file, or Ragex MCP tools instead.",
+          "Execute a shell bash command and return standard output / error. User toolchain paths (~/.asdf/shims, ~/.cargo/bin, ERL_HOME) are automatically loaded. FALLBACK TOOL ONLY: You MUST call dedicated tools (Ragex RAG/MCP tools, file tools, git tools, native language tools like `cure_eval` / `elixir_eval`) instead of plain bash whenever possible. Plain bash is reserved strictly for build/test runners (`mix compile`, `mix test`, `cure check`, `cargo build`) or commands with no dedicated tool equivalent. Pass `async: true` for long-running build/test tasks to run them in the background without blocking. Returns a job ID immediately when `async: true` and automatically records a completion message to the session when finished. You can check progress with `job_status`. Do NOT run polling bash loops (`pgrep`, `sleep`). STRICT RESTRICTION: Do NOT use bash with grep, sed, find, cat, head, tail, xargs, or git for code searching, symbol finding, reading, or editing file content -- use read_file (with start_line/end_line), read_files, grep_search, replace_file, or Ragex MCP tools instead. Call `python`/`python3` ONLY as a strict last resort; NEVER write/run ad-hoc `/tmp/*.py` scratch scripts or `python3 -c` to inspect, parse, or edit files.",
         parameters: %{
           type: "object",
           properties: %{
@@ -257,6 +255,34 @@ defmodule Yoke.Plugin.DefaultTools do
         execute: &evaluate_elixir/1
       },
       %{
+        name: "cure_eval",
+        description:
+          "Type-check (`mode: \"check\"`, default, includes compiler tips `H001`–`H019`), compile and execute (`mode: \"run\"`), or explain a Cure diagnostic/tip code (`mode: \"explain\"`, passing e.g. `\"E042\"` or `\"H001\"` in `code`) using the `cure` compiler. Automatically enriches any `Eddd` compiler error with `cure explain`. Allowed by default.",
+        parameters: %{
+          type: "object",
+          properties: %{
+            code: %{
+              type: "string",
+              description:
+                "Cure source snippet to check/run, or a diagnostic/tip code (`Eddd` / `H001`–`H019`) when `mode: \"explain\"`."
+            },
+            mode: %{
+              type: "string",
+              enum: ["check", "run", "explain"],
+              description:
+                "Execution mode: `check` (default, fast type/proof check), `run`, or `explain` (runs `cure explain <code>`)."
+            },
+            hints: %{
+              type: "boolean",
+              description:
+                "Control Cure v0.40.0 compiler tips (`H001`–`H019`): in `run` mode pass `true` for `--hints`; in `check` mode pass `false` for `--no-tips`."
+            }
+          },
+          required: ["code"]
+        },
+        execute: &evaluate_cure/1
+      },
+      %{
         name: "ask_question",
         description:
           "Ask the user one or more multiple-choice questions or request user feedback/clarification via interactive CLI UI modal. Use this whenever there is an ambiguity, design trade-off, unresolved tension, or implicit question to settle with the user instead of stating it in plain text.",
@@ -373,14 +399,14 @@ defmodule Yoke.Plugin.DefaultTools do
       %{
         name: "run_linter",
         description:
-          "Run linters and static analysis tools against whole project, diff, or CR targets. Supports cross-language MetaCredo (metacredo), Elixir (credo, oeditus_credo, dialyzer, propwise), Java (javac to compile main and test sources via ./mvnw or ./gradlew, mvn, checkstyle), Rust (cargo for cargo check, clippy for cargo clippy), and Go (go for go vet).",
+          "Run linters and static analysis tools against whole project, diff, or CR targets. Supports cross-language MetaCredo (metacredo), Elixir (credo, oeditus_credo, dialyzer, propwise, prisma), Java (javac to compile main and test sources via ./mvnw or ./gradlew, mvn, checkstyle), Rust (cargo for cargo check, clippy for cargo clippy), and Go (go for go vet).",
         parameters: %{
           type: "object",
           properties: %{
             args: %{
               type: "string",
               description:
-                "Linter command arguments (e.g. 'metacredo', 'metacredo diff', 'go', 'javac', 'cargo', 'clippy', 'credo', 'checkstyle', 'propwise cr main', 'oeditus_credo diff', 'all cr main')."
+                "Linter command arguments (e.g. 'metacredo', 'metacredo diff', 'prisma', 'go', 'javac', 'cargo', 'clippy', 'credo', 'checkstyle', 'propwise cr main', 'oeditus_credo diff', 'all cr main')."
             }
           },
           required: ["args"]
@@ -517,9 +543,13 @@ defmodule Yoke.Plugin.DefaultTools do
          :ok <- validate_rust_write(path, content),
          :ok <- validate_go_write(path, content),
          :ok <- validate_js_ts_write(path, content),
+         :ok <- validate_ruby_write(path, content),
+         :ok <- validate_cpp_write(path, content),
+         :ok <- validate_cure_write(path, content),
          :ok <- path |> Path.dirname() |> File.mkdir_p(),
          :ok <- File.write(path, content) do
-      {:ok, "Successfully wrote #{byte_size(content)} bytes to #{path}"}
+      base = "Successfully wrote #{byte_size(content)} bytes to #{path}"
+      {:ok, base <> maybe_auto_check_cure_write(path)}
     else
       {:error, reason} when is_binary(reason) -> {:error, reason}
       {:error, reason} -> {:error, "Failed to write file '#{path}': #{inspect(reason)}"}
@@ -532,8 +562,12 @@ defmodule Yoke.Plugin.DefaultTools do
         if String.contains?(content, target) do
           updated = String.replace(content, target, replacement)
 
-          case File.write(path, updated) do
-            :ok -> {:ok, "Successfully replaced target text in #{path}"}
+          with :ok <- validate_cure_write(path, updated),
+               :ok <- File.write(path, updated) do
+            base = "Successfully replaced target text in #{path}"
+            {:ok, base <> maybe_auto_check_cure_write(path)}
+          else
+            {:error, reason} when is_binary(reason) -> {:error, reason}
             {:error, reason} -> {:error, "Failed to write to file '#{path}': #{inspect(reason)}"}
           end
         else
@@ -573,34 +607,51 @@ defmodule Yoke.Plugin.DefaultTools do
   end
 
   def execute_bash(%{"command" => cmd} = args) do
-    cwd = Map.get(args, "_session_cwd", File.cwd!())
+    cwd = Map.get(args, "_session_cwd") || File.cwd!()
     session_id = Map.get(args, "_session_id")
     is_async = Map.get(args, "async", false)
 
     Yoke.BashTracker.record(cmd, cwd: cwd, session_id: session_id, async: is_async)
 
-    if is_async do
-      # `start_job/2` either returns `{:ok, job_id, log_file}` or raises; any
-      # failure to spawn the job is turned into an error tuple by the
-      # function-level `rescue` below.
-      {:ok, job_id, log_file} =
-        Yoke.TaskEngine.JobManager.start_job(cmd, cwd: cwd, session_id: session_id)
-
-      {:ok,
-       "Started background job '#{job_id}' (log: #{log_file}) as an asynchronous OTP process. The job will record its completion in this session automatically. Continue with other work in this turn, check progress via job_status, or complete your turn so the user can continue once the job finishes."}
-    else
-      {env, exec_cmd} = Yoke.TaskEngine.JobManager.prepare_environment(cmd)
-
-      case System.cmd("sh", ["-c", exec_cmd], env: env, stderr_to_stdout: true) do
-        {output, 0} ->
-          {:ok, Yoke.Json.sanitize_utf8(output)}
-
-        {output, code} ->
-          {:ok, Yoke.Json.sanitize_utf8("Command exited with status #{code}:\n#{output}")}
+    policy_result =
+      if Yoke.Config.enforce_bash_analogs?(cwd) do
+        Yoke.BashTracker.check_bash_policy(cmd, cwd: cwd)
+      else
+        :allow
       end
+
+    case policy_result do
+      {:block, %{message: message}} ->
+        {:error, message}
+
+      :allow ->
+        run_bash_command(cmd, cwd, session_id, is_async)
     end
   rescue
     e -> {:error, "Execution exception: #{inspect(e)}"}
+  end
+
+  defp run_bash_command(cmd, cwd, session_id, true) do
+    # `start_job/2` either returns `{:ok, job_id, log_file}` or raises; any
+    # failure to spawn the job is turned into an error tuple by the
+    # caller's `rescue`.
+    {:ok, job_id, log_file} =
+      Yoke.TaskEngine.JobManager.start_job(cmd, cwd: cwd, session_id: session_id)
+
+    {:ok,
+     "Started background job '#{job_id}' (log: #{log_file}) as an asynchronous OTP process. The job will record its completion in this session automatically. Continue with other work in this turn, check progress via job_status, or complete your turn so the user can continue once the job finishes."}
+  end
+
+  defp run_bash_command(cmd, _cwd, _session_id, false) do
+    {env, exec_cmd} = Yoke.TaskEngine.JobManager.prepare_environment(cmd)
+
+    case System.cmd("sh", ["-c", exec_cmd], env: env, stderr_to_stdout: true) do
+      {output, 0} ->
+        {:ok, Yoke.Json.sanitize_utf8(output)}
+
+      {output, code} ->
+        {:ok, Yoke.Json.sanitize_utf8("Command exited with status #{code}:\n#{output}")}
+    end
   end
 
   def job_status_tool(%{"job_id" => job_id} = args) do
@@ -902,6 +953,41 @@ defmodule Yoke.Plugin.DefaultTools do
     e -> {:error, "Evaluation exception: #{Exception.format(:error, e, __STACKTRACE__)}"}
   end
 
+  def evaluate_cure(%{"code" => code, "mode" => "explain"}) when is_binary(code) do
+    Yoke.Cure.Compiler.explain(String.trim(code))
+  end
+
+  def evaluate_cure(%{"code" => code} = args) when is_binary(code) do
+    mode = Map.get(args, "mode", "check")
+    hints = Map.get(args, "hints")
+
+    tmp_path =
+      Path.join(
+        System.tmp_dir!(),
+        "yoke_eval_#{System.unique_integer([:positive])}.cure"
+      )
+
+    try do
+      with :ok <- File.write(tmp_path, code) do
+        case mode do
+          "run" ->
+            run_args = if hints == true, do: ["run", "--hints", tmp_path], else: ["run", tmp_path]
+            Yoke.Cure.Compiler.run_cure(run_args, cwd: Path.dirname(tmp_path))
+
+          _ ->
+            check_opts =
+              if hints == false,
+                do: [cwd: Path.dirname(tmp_path), tips: false],
+                else: [cwd: Path.dirname(tmp_path)]
+
+            Yoke.Cure.Compiler.check(tmp_path, check_opts)
+        end
+      end
+    after
+      File.rm(tmp_path)
+    end
+  end
+
   def ask_question(args) do
     questions =
       cond do
@@ -986,7 +1072,7 @@ defmodule Yoke.Plugin.DefaultTools do
     sub_id = "sub_#{System.unique_integer([:positive])}"
     parent_session_id = Map.get(args, "_session_id")
     model = Map.get(args, "_session_model")
-    cwd = Map.get(args, "_session_cwd", ".")
+    cwd = Map.get(args, "_session_cwd") || "."
 
     Task.start(fn ->
       result = run_subagent_turn(sub_id, model, cwd, prompt, parent_provider_options(args))
@@ -1000,7 +1086,7 @@ defmodule Yoke.Plugin.DefaultTools do
   defp spawn_subagent_sync(args, prompt) do
     sub_id = "sub_#{System.unique_integer([:positive])}"
     model = Map.get(args, "_session_model")
-    cwd = Map.get(args, "_session_cwd", ".")
+    cwd = Map.get(args, "_session_cwd") || "."
 
     case run_subagent_turn(sub_id, model, cwd, prompt, parent_provider_options(args)) do
       {:ok, %{content: content}} -> {:ok, content}
@@ -1130,7 +1216,7 @@ defmodule Yoke.Plugin.DefaultTools do
   def linter_tool(%{"args" => args} = tool_args) do
     case Yoke.Linter.run(
            args,
-           Map.get(tool_args, "_session_cwd", "."),
+           Map.get(tool_args, "_session_cwd") || ".",
            parent_provider_options(tool_args)
          ) do
       {:ok, out} -> {:ok, out}
@@ -1213,8 +1299,7 @@ defmodule Yoke.Plugin.DefaultTools do
   defp validate_go_write(path, content) do
     if Path.extname(path) == ".go" and
          Code.ensure_loaded?(Metastatic.Adapters.Go) and
-         Code.ensure_loaded?(GoSubprocess) and
-         GoSubprocess.available?() do
+         Metastatic.Adapters.Go.available?() do
       case Metastatic.Adapters.Go.parse(content) do
         {:ok, _ast} ->
           :ok
@@ -1240,8 +1325,8 @@ defmodule Yoke.Plugin.DefaultTools do
       end
 
     if adapter != nil and
-         System.find_executable("node") != nil and
-         Code.ensure_loaded?(adapter) do
+         Code.ensure_loaded?(adapter) and
+         adapter.available?() do
       case adapter.parse(content) do
         {:ok, _ast} ->
           :ok
@@ -1262,5 +1347,150 @@ defmodule Yoke.Plugin.DefaultTools do
     end
   rescue
     _ -> :ok
+  end
+
+  defp validate_ruby_write(path, content) do
+    if Path.extname(path) == ".rb" and
+         Code.ensure_loaded?(Metastatic.Adapters.Ruby) and
+         Metastatic.Adapters.Ruby.available?() do
+      case Metastatic.Adapters.Ruby.parse(content) do
+        {:ok, _ast} ->
+          :ok
+
+        {:error, reason} when is_binary(reason) ->
+          if ruby_parser_unavailable_error?(reason) do
+            :ok
+          else
+            {:error, "Ruby syntax error for '#{path}': #{reason}"}
+          end
+      end
+    else
+      :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp ruby_parser_unavailable_error?(reason) do
+    String.starts_with?(reason, "Ruby parser unavailable:") or
+      String.starts_with?(reason, "Exit code ") or
+      String.starts_with?(reason, "Failed to run ") or
+      String.contains?(reason, "LoadError") or
+      String.contains?(reason, "GemNotFound")
+  end
+
+  @cpp_write_extensions [".cpp", ".cxx", ".cc", ".hpp", ".hxx", ".ipp", ".hh"]
+
+  defp validate_cpp_write(path, content) do
+    if Path.extname(path) in @cpp_write_extensions do
+      cond do
+        Code.ensure_loaded?(Metastatic.Adapters.Cpp) and Metastatic.Adapters.Cpp.available?() ->
+          validate_cpp_via_metastatic(path, content)
+
+        Code.ensure_loaded?(Ragex.Editor.Validators.Cpp) and not local_cpp_include?(content) ->
+          validate_cpp_via_ragex(path, content)
+
+        true ->
+          :ok
+      end
+    else
+      :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp validate_cpp_via_metastatic(path, content) do
+    case Metastatic.Adapters.Cpp.parse(content) do
+      {:ok, _ast} ->
+        :ok
+
+      {:error, "C++ parser " <> _} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, "C++ syntax error for '#{path}': #{reason}"}
+    end
+  end
+
+  defp validate_cpp_via_ragex(path, content) do
+    # credo:disable-for-lines:2
+    with {:error, [_ | _] = errors} <-
+           apply(Ragex.Editor.Validators.Cpp, :validate, [content, [path: path]]),
+         %{message: message} <- Enum.find(errors, &(Map.get(&1, :severity) == :error)),
+         false <- cpp_missing_header_error?(message) do
+      {:error, "C++ validation error for '#{path}': #{message}"}
+    else
+      _ -> :ok
+    end
+  end
+
+  defp local_cpp_include?(content) when is_binary(content) do
+    Regex.match?(~r/^\s*#\s*include\s+"/m, content)
+  end
+
+  defp cpp_missing_header_error?(message) when is_binary(message) do
+    Regex.match?(
+      ~r/\.(?:h|hh|hpp|hxx|ipp|inc):|file not found|No such file/i,
+      message
+    )
+  end
+
+  defp cpp_missing_header_error?(_), do: false
+
+  defp validate_cure_write(path, content) do
+    if Path.extname(path) == ".cure" do
+      Yoke.Cure.AST.validate_syntax(content, path: path)
+    else
+      :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  @doc false
+  def maybe_auto_check_cure_write(path, opts \\ []) do
+    if Path.extname(path) == ".cure" do
+      cwd = Keyword.get_lazy(opts, :cwd, fn -> cure_project_root_for(path) end)
+      cfg = Yoke.Cure.Config.resolve(cwd, opts)
+
+      if cfg.auto_check_on_write and
+           (Keyword.has_key?(opts, :runner) or Yoke.Cure.Compiler.available?()) do
+        case Yoke.Cure.Compiler.check(path, Keyword.put(opts, :cwd, cwd)) do
+          {:ok, ""} ->
+            ""
+
+          {:ok, output} ->
+            "\n\n[cure check]\n" <> output
+
+          {:error, output} ->
+            "\n\n[cure check errors]\n" <> output
+        end
+      else
+        ""
+      end
+    else
+      ""
+    end
+  rescue
+    _ -> ""
+  end
+
+  defp cure_project_root_for(path) do
+    abs_dir = path |> Path.expand() |> Path.dirname()
+    find_cure_root_upwards(abs_dir) || File.cwd!()
+  end
+
+  defp find_cure_root_upwards(dir) do
+    cond do
+      Yoke.Cure.Compiler.has_manifest?(dir) or File.dir?(Path.join(dir, ".yoke")) ->
+        dir
+
+      Path.dirname(dir) == dir ->
+        nil
+
+      true ->
+        find_cure_root_upwards(Path.dirname(dir))
+    end
   end
 end

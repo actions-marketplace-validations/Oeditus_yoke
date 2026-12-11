@@ -10,7 +10,7 @@ defmodule Yoke.Hands.Environment do
   """
 
   @default_path "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
-  @inherited_paths ~w(MIX_HOME HEX_HOME MIX_ARCHIVES ERL_HOME)
+  @inherited_paths ~w(MIX_HOME HEX_HOME MIX_ARCHIVES ERL_HOME CURE_HOME CURE_ESCRIPT)
   @erts_env_vars ~w(ROOTDIR BINDIR EMU PROGNAME)
 
   @type entry :: {String.t(), String.t() | nil}
@@ -73,6 +73,12 @@ defmodule Yoke.Hands.Environment do
         if Map.get(parent_env, "ERL_ROOTDIR") == release_root do
           System.delete_env("ERL_ROOTDIR")
         end
+
+        # Inside an assembled OTP release, MIX_ENV is meaningless for Yoke
+        # itself and breaks dev/test-only Mix tools (credo, prisma, dialyzer,
+        # oeditus_credo, propwise) when Yoke shells out to `mix` on the
+        # underlying project if the caller had MIX_ENV=prod set.
+        System.delete_env("MIX_ENV")
 
         parent_env
         |> Map.keys()

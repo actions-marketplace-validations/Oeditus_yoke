@@ -177,6 +177,8 @@ defmodule Yoke.CI.Review do
   defp maybe_put(list, _key, nil), do: list
   defp maybe_put(list, key, value), do: Keyword.put(list, key, value)
 
+  defp parse_findings(%{findings: findings}) when is_list(findings), do: {:ok, findings}
+
   defp parse_findings(%{content: content}) do
     case PRReview.Findings.parse_review(content) do
       {:ok, findings} -> {:ok, findings}
@@ -268,7 +270,11 @@ defmodule Yoke.CI.Review do
     do: {:error, "Cannot post a review without a PR number; run with --pr <number>."}
 
   defp post_review(context, findings, _cwd) do
-    body = PRReview.build_pr_comment_body(findings, "", cwd: context.cwd)
+    body =
+      PRReview.build_pr_comment_body(findings, "",
+        cwd: context.cwd,
+        ownership_notice: PRReview.Context.ownership_notice(context)
+      )
 
     case PRReview.post_context_review(context, findings, body) do
       {:ok, result} -> {:ok, result}
